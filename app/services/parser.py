@@ -57,9 +57,17 @@ _QTY_LINE_RE = re.compile(
 )
 
 # Receipt date formats
+# Standalone footer summary like "INSTANT SAVINGS   $10.00" (no item reference).
+# Real Costco receipts print this as a totals line at the bottom; it is NOT an
+# item-level discount and must not be attached to the last parsed item.
+_INSTANT_SAVINGS_SUMMARY_RE = re.compile(
+    r"^\s*INSTANT\s+SAVINGS\s+\$?\d{1,6}\.\d{2}\s*$", re.IGNORECASE
+)
+
 _DATE_PATTERNS = [
     (re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b"), "ymd"),
-    (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b"), "mdy4"),
+    # Real Costco footers glue the time to the year: "12/05/202618:44"
+    (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})(?=\d{2}:\d{2}|\b)"), "mdy4"),
     (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2})\b"), "mdy2"),
     (
         re.compile(
@@ -212,6 +220,10 @@ def parse_receipt_text(
         if any(k in upper for k in ("SUBTOTAL", "TOTAL TAX", "AMOUNT DUE", "APPROVED", "ITEMS SOLD")):
             continue
 
+        # Skip footer "INSTANT SAVINGS $X.XX" summary lines (no item reference)
+        if _INSTANT_SAVINGS_SUMMARY_RE.match(line):
+            continue
+
         # Check discount/TPD/instant-savings line first (e.g. "345678 /1234567 10.00-" or "TPD/HUGGIES 5.00-")
         dm = _DISCOUNT_REF_RE.search(line)
         if dm and (
@@ -224,6 +236,11 @@ def parse_receipt_text(
             disc = round(float(dm.group("amt")), 2)
             ref = normalize_item_number(dm.group("ref") or "")
             tpd_label = (dm.group("tpd_label") or "").strip().lower()
+            # "TPD/1234567" (numeric reference) is captured into tpd_label by the
+            # regex alternation; treat digit-only labels as item-number references.
+            if not ref and tpd_label.isdigit() and 4 <= len(tpd_label) <= 12:
+                ref = normalize_item_number(tpd_label)
+                tpd_label = ""
             target_item: dict[str, Any] | None = None
             if ref and ref in items_by_number:
                 target_item = items_by_number[ref][-1]

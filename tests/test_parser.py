@@ -123,3 +123,48 @@ def test_parse_warns_on_subtotal_mismatch():
     parsed = parse_receipt_text(text, WAREHOUSES, fallback_date=date(2026, 12, 21))
     assert len(parsed["items"]) == 1
     assert any("subtotal is $79.98" in w for w in parsed["warnings"])
+
+
+def test_instant_savings_footer_summary_is_not_item_discount():
+    """Footer 'INSTANT SAVINGS $X.XX' is a receipt-level summary, not an item discount.
+
+    Regression test for sample_receipt2.txt: the summary line must not be
+    attached to the last parsed item (which caused a $10 subtotal mismatch).
+    """
+    sample = Path("sample_data/sample_receipt2.txt").read_text(encoding="utf-8")
+    warehouses = [
+        {"id": 1, "code": "1341", "name": "Pleasanton", "address": "7200 Johnson Drive, Pleasanton, CA 94588", "is_primary": 1},
+    ]
+    parsed = parse_receipt_text(sample, warehouses, fallback_date=date(2025, 1, 20))
+
+    assert parsed["purchase_date"] == "2026-12-05"  # footer "12/05/202618:44" (time glued to year)
+    assert parsed["warehouse_id"] == 1
+    assert parsed["receipt_number"] == "21134100304962612051844"
+    assert parsed["subtotal"] == 91.60
+    assert parsed["warnings"] == []
+    assert len(parsed["items"]) == 8
+
+    pant = next(i for i in parsed["items"] if i["item_number"] == "2007636")
+    assert pant["qty"] == 2.0
+    assert pant["unit_price_paid"] == 14.99
+    assert pant["instant_savings_applied"] == 5.00  # $10 coupon split across qty 2
+
+    last = parsed["items"][-1]
+    assert last["item_number"] == "41400"
+    assert last["instant_savings_applied"] == 0.0  # footer summary NOT applied here
+
+
+def test_tpd_numeric_reference_attaches_to_referenced_item():
+    """TPD/1234567 (numeric reference) must attach to that item, not the last item."""
+    text = """
+    E   1234567 HUGGIES PLUS 4   49.99 N
+    E   7654321 KIRKLAND TP      21.99 N
+     TPD/1234567  4.00-
+    SUBTOTAL 67.98
+    """
+    parsed = parse_receipt_text(text, WAREHOUSES, fallback_date=date(2026, 12, 21))
+    huggies, tp = parsed["items"]
+    assert huggies["item_number"] == "1234567"
+    assert huggies["instant_savings_applied"] == 4.00
+    assert tp["item_number"] == "7654321"
+    assert tp["instant_savings_applied"] == 0.0

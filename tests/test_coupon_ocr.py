@@ -365,3 +365,66 @@ def test_auto_rescan_stale_parser_version_and_sibling_date_reuse(tmp_path: Path,
         }
         assert versions[page1] == COUPON_OCR_PARSER_VERSION
         assert versions[page2] == COUPON_OCR_PARSER_VERSION
+
+
+def test_decimal_off_cross_check_and_multi_offer_flag():
+    """Cards like 'SAVE $250...' listing '$2.50 OFF' / '$3 OFF' / '$5 OFF' fix to $2.50 and set multi_offer."""
+    words = [
+        OcrWord("SAVE", 40, 30, 100, 36),
+        OcrWord("$250...", 150, 20, 150, 68),
+        OcrWord("Kirkland", 40, 100, 100, 26),
+        OcrWord("Signature", 150, 100, 100, 26),
+        OcrWord("$5", 40, 140, 35, 24),
+        OcrWord("OFF", 80, 140, 45, 24),
+        OcrWord("$2.50", 140, 140, 65, 24),
+        OcrWord("OFF", 210, 140, 45, 24),
+        OcrWord("Super", 40, 175, 70, 24),
+        OcrWord("B-Complex", 120, 175, 110, 24),
+        OcrWord("Item", 40, 215, 55, 22),
+        OcrWord("238120", 105, 215, 90, 22),
+        OcrWord("1050777", 205, 215, 95, 22),
+        OcrWord("LIMIT", 40, 250, 65, 22),
+        OcrWord("15", 115, 250, 35, 22),
+        # Second single-offer card below it
+        OcrWord("SAVE", 40, 820, 100, 36),
+        OcrWord("$4.50*", 150, 810, 140, 64),
+        OcrWord("Advil", 40, 890, 80, 26),
+        OcrWord("Tablets", 130, 890, 90, 26),
+        OcrWord("Item", 40, 930, 55, 22),
+        OcrWord("573015", 105, 930, 90, 22),
+    ]
+    cards = parse_coupon_page_cards(
+        words,
+        "SAVE $250... Kirkland Signature $5 OFF $2.50 OFF Super B-Complex Item 238120 1050777 LIMIT 15",
+        1600,
+        2400,
+        "https://example.com/page-18.jpg",
+        "2026-12-21",
+        "2027-01-18",
+    )
+    vitamins = next(c for c in cards if "238120" in c.item_numbers)
+    assert vitamins.discount_amount == 2.50
+    assert vitamins.multi_offer is True
+    assert vitamins.quantity_limit == 15
+
+    advil = next(c for c in cards if c.item_numbers == ["573015"])
+    assert advil.discount_amount == 4.50
+    assert advil.multi_offer is False
+
+
+def test_pixel_profile_trims_trailing_low_baseline_dots():
+    """Trailing '...' dots at the bottom baseline must not mask raised superscript digits."""
+    img = Image.new("L", (220, 80), 255)
+    draw = ImageDraw.Draw(img)
+    # Full-height leading digit "2"
+    draw.rectangle((10, 10, 34, 70), fill=20)
+    # Two raised shorter superscript digits "5" and "0"
+    draw.rectangle((48, 10, 68, 42), fill=20)
+    draw.rectangle((80, 10, 100, 42), fill=20)
+    # Three trailing baseline dots ("...") slightly taller than speck noise
+    draw.rectangle((116, 56, 128, 69), fill=20)
+    draw.rectangle((140, 56, 152, 69), fill=20)
+    draw.rectangle((164, 56, 176, 69), fill=20)
+
+    word = OcrWord("$250...", 8, 8, 172, 64)
+    assert _is_superscript_pixel_profile(img, word) is True

@@ -1,6 +1,6 @@
 # Costco Adjust — User Guide & Instruction Manual
 
-**Version:** `0.3.5` · **Last updated:** `2026-12-26`
+**Version:** `0.3.6` · **Last updated:** `2026-12-26`
 
 > This is a **living document**. Anytime a feature, screen, setting, or limit is added, changed, or removed, this guide and its Change Log are updated in the same change. You can also read it anytime inside the app at **`/guide`**.
 
@@ -78,7 +78,7 @@ Every method opens the **Review & Confirm Receipt** screen:
 2. Downloads each **full-resolution coupon-book scan once** and runs local upscaled green-channel Tesseract OCR (cached in SQLite `coupon_pages` with a `parser_version` so each book is scanned once and automatically re-scanned once after OCR parser upgrades; old unresolved OCR rows are replaced without touching manual/CSV deals or `adjusted`/`dismissed` history).
 3. Uses spatial bounding-box parsing to extract both:
    - **Exact item-number deals** (`Item 1692255` → `SAVE $4`).
-   - **Superscript cent detection & cross-checks:** Costco scans print cents as superscripts with no decimal point (e.g., `SAVE $4⁵⁰*`). The parser cross-checks card-level `Instant Savings -X.XX` and `Warehouse Price` lines first, then checks split-token TSV bounding-box height/baseline, then checks the pixel-height ink profile inside merged badges (like `$450` vs full-height `$250`), and only falls back to common cent-suffix normalization when image pixels and breakdown lines are unavailable. Pages that miss their footer date range reuse the footer date range from sibling pages in the same coupon book post.
+   - **Superscript cent detection & cross-checks:** Costco scans print cents as superscripts with no decimal point (e.g., `SAVE $4⁵⁰*`). The parser cross-checks card-level `Instant Savings -X.XX`, `$X.XX OFF`, and `Warehouse Price` lines first, then checks split-token TSV bounding-box height/baseline, then checks the pixel-height ink profile inside merged badges (trimming trailing baseline dots like `...` so `$450` differs from full-height `$250`), and only falls back to common cent-suffix normalization when image pixels and breakdown lines are unavailable. Multi-offer boxes listing multiple `$X OFF` sub-offers are flagged in their deal note to verify the exact discount on the scan. Pages that miss their footer date range reuse the footer date range from sibling pages in the same coupon book post.
    - **Name matches** can occur when the scanner misses an item number or Costco prints *"Item numbers vary."* (e.g., **Huggies® Plus Diapers — `SAVE $10*`**). If the coupon title contains a 6- or 7-digit number, your receipt must match one of those numbers and share a keyword. Otherwise, the app skips common promotional and category words and looks for the first remaining word on the receipt. Short names like Lee also require a shared keyword like “jogger.” Generic words like “Greek yogurt” alone cannot trigger a match. Abbreviations and scan errors can still cause missed or incorrect matches. Check the brand, size, and quantity before claiming savings. These suggestions are marked **`Auto-matched by name — verify scan`** with a direct **View Coupon Scan ↗** link.
 
 Manual entry and **Bulk Import (Text or CSV)** remain available as optional backups for local `.97` in-store sightings or custom promos:
@@ -189,6 +189,9 @@ If you specifically want Docker containers to update automatically, you can opt 
 ---
 
 ## 9. Change Log
+
+### `0.3.6` — 2026-12-26
+- **Multi-offer Coupon Book box & `$X.XX OFF` cross-check fixes:** Extended Tier 1 OCR price cross-checks to inspect card-level `$X.XX OFF` lines (fixing multi-offer boxes like `SAVE $250...` with `$2.50 OFF` down to `$2.50`), trimmed trailing low-baseline dots (`...`) during pixel-height superscript analysis, flagged multi-offer boxes containing two or more distinct `$X[.XX] OFF` sub-offers with a verify-exact-discount note, and bumped `COUPON_OCR_PARSER_VERSION` to `3` so cached pages auto re-scan once.
 
 ### `0.3.5` — 2026-12-26
 - **Coupon Book OCR superscript & date fixes:** Added 4-tier superscript cent detection (`Instant Savings` / `Warehouse Price` cross-check, split-token bounding-box height, single-token pixel-height ink profile, and cent-suffix fallback), a matcher sanity guard blocking `amount_off` discounts `>= unit_price_paid`, sibling-page footer date range reuse, and `coupon_pages.parser_version` auto re-scan on parser upgrades (replacing only unresolved auto-extracted OCR rows).

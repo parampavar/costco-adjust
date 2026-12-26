@@ -27,7 +27,7 @@ from PIL import Image, ImageOps
 logger = logging.getLogger(__name__)
 
 _USER_AGENT = "CostcoAdjust/0.2 (self-hosted personal price-adjustment tracker)"
-COUPON_OCR_PARSER_VERSION = 2
+COUPON_OCR_PARSER_VERSION = 3
 
 # Handles "Dec. 21, 2026 - Jan. 18, 2027" (with periods/dashes)
 _FOOTER_RANGE_RE = re.compile(
@@ -45,10 +45,13 @@ _INSTANT_SAVINGS_RE = re.compile(
 _WAREHOUSE_PRICE_RE = re.compile(
     r"warehouse\s+price\s*[:\-–—−]?\s*\$?\s*(\d{1,4}\.\d{2})", re.IGNORECASE
 )
+_DECIMAL_OFF_RE = re.compile(r"\$\s*(\d{1,4}\.\d{2})\s*off\b", re.IGNORECASE)
+_SUB_OFFER_RE = re.compile(r"\$\s*(\d{1,4}(?:\.\d{2})?)\s*off\b", re.IGNORECASE)
 _COMMON_CENT_ENDINGS = {"20", "25", "30", "40", "50", "60", "70", "75", "80", "90"}
 _OCR_AUTO_NOTES = (
     "Auto-extracted via Coupon Book OCR",
     "Auto-extracted (Item numbers vary — verify scan)",
+    "Auto-extracted (Multi-offer box — verify exact discount on scan)",
 )
 _WP_SIZE_SUFFIX_RE = re.compile(r"-\d+x\d+(?=\.(?:jpe?g|png|webp)$)", re.IGNORECASE)
 
@@ -101,6 +104,7 @@ class ExtractedCouponCard:
     promo_end: str
     page_url: str
     quantity_limit: int | None = None
+    multi_offer: bool = False
 
 
 def _parse_abbrev_date(raw: str) -> str | None:
@@ -251,6 +255,26 @@ def _extract_card_warehouse_price(zone_text: str) -> float | None:
     return round(val, 2) if val > 0 else None
 
 
+def _extract_card_decimal_offs(zone_text: str) -> list[float]:
+    """Return explicit decimal '$X.XX OFF' amounts listed inside a coupon card."""
+    out: list[float] = []
+    for m in _DECIMAL_OFF_RE.finditer(zone_text):
+        val = round(float(m.group(1)), 2)
+        if 0.25 <= val <= 2500.0 and val not in out:
+            out.append(val)
+    return out
+
+
+def _extract_card_sub_offers(zone_text: str) -> list[float]:
+    """Return distinct '$X[.XX] OFF' sub-offer amounts listed inside a card."""
+    out: list[float] = []
+    for m in _SUB_OFFER_RE.finditer(zone_text):
+        val = round(float(m.group(1)), 2)
+        if 0.25 <= val <= 2500.0 and val not in out:
+            out.append(val)
+    return out
+
+
 def _is_split_superscript(dollar_word: OcrWord, cent_word: OcrWord, width: int) -> bool:
     """Detect separate TSV tokens like '$4' + smaller raised '50'."""
     cents = cent_word.text.strip().rstrip("*?.,;:)")
@@ -335,6 +359,16 @@ def _is_superscript_pixel_profile(image: Image.Image | None, word: OcrWord) -> b
     segments = [(a, b) for a, b in segments if (b - a + 1) >= max(4, ch // 6)]
     if len(segments) < 3:
         return None
+
+    # Trim trailing low-baseline punctuation dots (e.g. "...") so they do not mask the last digits
+    max_seg_h = max((b - a + 1) for a, b in segments)
+    overall_top = min(a for a, _ in segments)
+    while len(segments) > 3:
+        s_top, s_bot = segments[-1]
+        if (s_bot - s_top + 1) <= 0.35 * max_seg_h and s_top >= overall_top + 0.60 * max_seg_h:
+            segments.pop()
+        else:
+            break
 
     earlier = segments[:-2]
     trailing = segments[-2:]
@@ -452,14 +486,25 @@ def parse_coupon_page_cards(
         zone.sort(key=lambda w: (w.top // 28, w.left))
         zone_text = " ".join(w.text for w in zone)
 
-        # Tier 1: Cross-check against real decimal "Instant Savings -X.XX" on the card
+        # Tier 1: Cross-check against real decimal "Instant Savings -X.XX" or "$X.XX OFF" lines
         inst_savings = _extract_card_instant_savings(zone_text)
         wh_price = _extract_card_warehouse_price(zone_text)
+        decimal_offs = _extract_card_decimal_offs(zone_text)
+        sub_offers = _extract_card_sub_offers(zone_text)
+        multi_offer = len(sub_offers) >= 2
+
+        matched_decimal_off = (
+            next((v for v in decimal_offs if abs(amt / 100.0 - v) < 0.02), None)
+            if amt >= 100 and decimal_offs
+            else None
+        )
         if inst_savings is not None:
             if abs(amt / 100.0 - inst_savings) < 0.02 or (wh_price is not None and amt >= wh_price):
                 amt = inst_savings
             elif needs_suffix_fallback and abs(_normalize_superscript_fallback(amt, raw_badge) - inst_savings) < 0.02:
                 amt = inst_savings
+        elif matched_decimal_off is not None:
+            amt = matched_decimal_off
         elif wh_price is not None and amt >= wh_price:
             cand = round(amt / 100.0, 2)
             if 0.25 <= cand < wh_price:
@@ -506,6 +551,7 @@ def parse_coupon_page_cards(
                 promo_end=promo_end,
                 page_url=page_url,
                 quantity_limit=qty_limit,
+                multi_offer=multi_offer,
             )
         )
 
@@ -610,12 +656,12 @@ def scan_coupon_book_post(
                     """
                     DELETE FROM price_observations
                     WHERE source_url = ?
-                      AND notes IN (?, ?)
+                      AND notes IN (?, ?, ?)
                       AND id NOT IN (
                           SELECT observation_id FROM adjustments WHERE status IN ('adjusted', 'dismissed')
                       )
                     """,
-                    (page_url, _OCR_AUTO_NOTES[0], _OCR_AUTO_NOTES[1]),
+                    (page_url, *_OCR_AUTO_NOTES),
                 )
 
             conn.execute(

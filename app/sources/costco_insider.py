@@ -121,7 +121,11 @@ class CouponFeedSource:
                                         promo_end=card.promo_end,
                                         quantity_limit=card.quantity_limit,
                                         source_url=card.page_url,
-                                        notes="Auto-extracted via Coupon Book OCR",
+                                        notes=(
+                                            "Auto-extracted (Multi-offer box — verify exact discount on scan)"
+                                            if card.multi_offer
+                                            else "Auto-extracted via Coupon Book OCR"
+                                        ),
                                     ),
                                     now_iso,
                                 )

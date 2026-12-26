@@ -173,6 +173,80 @@ SUBTOTAL                           126.95`;
     section.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  let pendingBulkJsonFile = null;
+  let pendingBulkData = null;
+
+  function computeBulkNewCount(parsed) {
+    if (!parsed) return 0;
+    const allowDup = Boolean(document.getElementById("bulk-allow-dup")?.checked);
+    return (parsed.receipts || []).filter((r) => {
+      if (!r.item_count) return false;
+      if (r.duplicate_receipt && !allowDup) return false;
+      return true;
+    }).length;
+  }
+
+  function updateBulkImportButton() {
+    const btn = document.getElementById("bulk-import-confirm-btn");
+    if (!btn || !pendingBulkData) return;
+    const count = computeBulkNewCount(pendingBulkData);
+    btn.textContent = count > 0
+      ? `Import ${count} Receipt${count === 1 ? "" : "s"} & Check Deals`
+      : "No Importable Receipts";
+    btn.disabled = count === 0;
+  }
+
+  function openBulkReview(parsed, fileObj) {
+    const section = document.getElementById("bulk-json-section");
+    const reviewSec = document.getElementById("review-section");
+    if (reviewSec) reviewSec.hidden = true;
+    if (!section) return;
+
+    pendingBulkJsonFile = fileObj;
+    pendingBulkData = parsed;
+
+    const allowDupEl = document.getElementById("bulk-allow-dup");
+    if (allowDupEl) allowDupEl.checked = false;
+
+    const summaryEl = document.getElementById("bulk-summary-text");
+    if (summaryEl) {
+      summaryEl.textContent =
+        `Found ${parsed.receipt_count} receipt(s) in ${parsed.original_filename || "file"}: ` +
+        `${parsed.new_count} ready to import, ${parsed.duplicate_count} duplicate(s), ` +
+        `${parsed.empty_count} without line items.`;
+    }
+
+    const tbody = document.getElementById("bulk-receipts-tbody");
+    if (tbody) {
+      tbody.innerHTML = "";
+      for (const r of parsed.receipts || []) {
+        let statusText = "Ready";
+        let statusClass = "pill pill-ok";
+        if (!r.item_count) {
+          statusText = "No items";
+          statusClass = "pill pill-warn";
+        } else if (r.duplicate_receipt) {
+          statusText = `Duplicate (${r.duplicate_receipt.match_reason})`;
+          statusClass = "pill pill-warn";
+        }
+        const subText = r.subtotal != null ? `$${Number(r.subtotal).toFixed(2)}` : "n/a";
+        const tr = createEl("tr", {}, [
+          createEl("td", { text: r.purchase_date || "" }),
+          createEl("td", { text: r.warehouse_label || (r.channel === "online" ? "Online" : "Warehouse") }),
+          createEl("td", { text: r.receipt_number || "n/a" }),
+          createEl("td", { text: String(r.item_count || 0) }),
+          createEl("td", { text: subText }),
+          createEl("td", {}, [createEl("span", { class: statusClass, text: statusText })]),
+        ]);
+        tbody.appendChild(tr);
+      }
+    }
+
+    updateBulkImportButton();
+    section.hidden = false;
+    section.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   // Global delegated click actions
   document.addEventListener("click", async (evt) => {
     const btn = evt.target.closest("[data-action]");
@@ -248,6 +322,39 @@ SUBTOTAL                           126.95`;
       } else if (action === "close-review") {
         const sec = document.getElementById("review-section");
         if (sec) sec.hidden = true;
+      } else if (action === "close-bulk-review") {
+        const sec = document.getElementById("bulk-json-section");
+        if (sec) sec.hidden = true;
+        pendingBulkJsonFile = null;
+        pendingBulkData = null;
+      } else if (action === "confirm-bulk-import") {
+        if (!pendingBulkJsonFile) {
+          showToast("No bulk JSON file loaded.", true);
+          return;
+        }
+        const allowDup = Boolean(document.getElementById("bulk-allow-dup")?.checked);
+        btn.disabled = true;
+        try {
+          const rawText = await pendingBulkJsonFile.text();
+          const url = allowDup ? "/api/receipts/import?allow_duplicates=true" : "/api/receipts/import";
+          const res = await apiJson(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: rawText,
+          });
+          const imported = res.imported_count || 0;
+          const dupSkipped = res.skipped_duplicate_count || 0;
+          const emptySkipped = res.skipped_empty_count || 0;
+          const parts = [`Imported ${imported} receipt(s)`];
+          if (dupSkipped) parts.push(`skipped ${dupSkipped} duplicate(s)`);
+          if (emptySkipped) parts.push(`skipped ${emptySkipped} empty`);
+          const newMatches = (res.matcher && res.matcher.created) || 0;
+          if (newMatches) parts.push(`${newMatches} deal match(es)`);
+          showToast(parts.join(", "));
+          setTimeout(() => window.location.reload(), 900);
+        } finally {
+          btn.disabled = false;
+        }
       } else if (action === "add-review-item") {
         addReviewRow({});
       } else if (action === "remove-review-item") {
@@ -311,6 +418,11 @@ SUBTOTAL                           126.95`;
     });
   }
 
+  const bulkAllowDupEl = document.getElementById("bulk-allow-dup");
+  if (bulkAllowDupEl) {
+    bulkAllowDupEl.addEventListener("change", updateBulkImportButton);
+  }
+
   const uploadForm = document.getElementById("upload-receipt-form");
   if (uploadForm) {
     uploadForm.addEventListener("submit", async (e) => {
@@ -320,13 +432,21 @@ SUBTOTAL                           126.95`;
         showToast("Choose a file first.", true);
         return;
       }
+      const fileObj = input.files[0];
       const fd = new FormData();
-      fd.append("file", input.files[0]);
+      fd.append("file", fileObj);
       try {
         showToast("Parsing receipt…");
         const parsed = await apiJson("/api/receipts/parse-upload", { method: "POST", body: fd });
-        openReview(parsed);
-        showToast(`Found ${parsed.items.length} item(s) — please review`);
+        if (parsed.bulk) {
+          openBulkReview(parsed, fileObj);
+          showToast(`Found ${parsed.receipt_count} receipts (${parsed.new_count} new)`);
+        } else {
+          const bulkSec = document.getElementById("bulk-json-section");
+          if (bulkSec) bulkSec.hidden = true;
+          openReview(parsed);
+          showToast(`Found ${parsed.items.length} item(s) — please review`);
+        }
       } catch (err) {
         showToast(err.message, true);
       }

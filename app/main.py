@@ -60,6 +60,7 @@ from app.services.parser import (
     extract_text_from_pdf,
     is_valid_image_bytes,
     parse_json_receipt,
+    parse_json_receipts,
     parse_receipt_text,
     parse_with_vision_ai,
 )
@@ -493,13 +494,83 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         warnings: list[str] = []
         if ext == ".json":
             try:
-                parsed = parse_json_receipt(raw_bytes.decode("utf-8"), warehouses, settings.today())
+                parsed_list = parse_json_receipts(
+                    raw_bytes.decode("utf-8"), warehouses, settings.today()
+                )
             except Exception as exc:
                 remove_uploaded_file(settings.uploads_dir, stored_name)
                 raise HTTPException(status_code=400, detail=f"Invalid JSON receipt: {exc}")
-            parsed["source"] = "json_import"
             remove_uploaded_file(settings.uploads_dir, stored_name)
             stored_name = ""
+            if len(parsed_list) > 500:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Too many receipts in one JSON file (max 500 per import).",
+                )
+            if len(parsed_list) > 1:
+                preview_rows: list[dict[str, Any]] = []
+                new_count = 0
+                dup_count = 0
+                empty_count = 0
+                seen_nums: set[str] = set()
+                seen_keys: set[tuple[str, int | None, float]] = set()
+                with get_conn(settings.db_path) as conn:
+                    for item in parsed_list:
+                        sub = item.get("subtotal")
+                        if sub is None:
+                            sub = round(
+                                sum(
+                                    max(0.0, float(it["unit_price_paid"]) - float(it["instant_savings_applied"])) * float(it["qty"])
+                                    for it in item.get("items", [])
+                                ),
+                                2,
+                            )
+                        rnum = str(item.get("receipt_number") or "").strip()
+                        rkey = (str(item.get("purchase_date") or ""), item.get("warehouse_id"), round(float(sub), 2))
+                        dup = None
+                        if item.get("items"):
+                            dup = find_duplicate_receipt(
+                                conn,
+                                receipt_number=rnum,
+                                purchase_date=item.get("purchase_date", ""),
+                                warehouse_id=item.get("warehouse_id"),
+                                subtotal=float(sub),
+                            )
+                            if dup is None and ((rnum and rnum in seen_nums) or (float(sub) > 0 and rkey in seen_keys)):
+                                dup = {"id": None, "match_reason": "in same file"}
+                        if not item.get("items"):
+                            empty_count += 1
+                        elif dup is not None:
+                            dup_count += 1
+                        else:
+                            new_count += 1
+                            if rnum:
+                                seen_nums.add(rnum)
+                            if float(sub) > 0:
+                                seen_keys.add(rkey)
+                        preview_rows.append(
+                            {
+                                "purchase_date": item["purchase_date"],
+                                "warehouse_label": item["warehouse_label"],
+                                "channel": item["channel"],
+                                "receipt_number": item["receipt_number"],
+                                "subtotal": float(sub),
+                                "item_count": len(item.get("items", [])),
+                                "duplicate_receipt": dup,
+                            }
+                        )
+                return {
+                    "bulk": True,
+                    "source": "json_import",
+                    "original_filename": orig_name,
+                    "receipt_count": len(parsed_list),
+                    "new_count": new_count,
+                    "duplicate_count": dup_count,
+                    "empty_count": empty_count,
+                    "receipts": preview_rows,
+                }
+            parsed = parsed_list[0]
+            parsed["source"] = "json_import"
         elif ext == ".txt":
             text = raw_bytes.decode("utf-8", errors="replace")
             parsed = parse_receipt_text(text, warehouses, settings.today())
@@ -612,46 +683,174 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         return {"receipt": receipt, "matcher": match_stats}
 
     @app.post("/api/receipts/import", dependencies=[Depends(require_auth)])
-    async def api_import_json_receipt(request: Request):
-        """Browser-extension-ready JSON import endpoint."""
+    async def api_import_json_receipt(
+        request: Request,
+        allow_duplicates: bool = Query(default=False),
+    ):
+        """Browser-extension and bulk JSON receipt import endpoint."""
         settings: Settings = request.app.state.settings
         raw_bytes = await request.body()
-        if len(raw_bytes) > 2 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="JSON payload too large.")
+        if len(raw_bytes) > settings.max_upload_bytes:
+            raise HTTPException(status_code=413, detail="JSON payload exceeds 15 MB limit.")
+        today = settings.today()
+        now_iso = settings.now_iso()
         with get_conn(settings.db_path) as conn:
             warehouses = list_warehouses(conn)
             try:
-                parsed = parse_json_receipt(
-                    raw_bytes.decode("utf-8"), warehouses, settings.today()
+                parsed_list = parse_json_receipts(
+                    raw_bytes.decode("utf-8"), warehouses, today
                 )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid receipt JSON: {exc}")
-            if not parsed["items"]:
-                raise HTTPException(status_code=400, detail="No valid items found in JSON.")
-            payload = ReceiptCreateRequest(
-                receipt_number=parsed["receipt_number"],
-                purchase_date=parsed["purchase_date"],
-                warehouse_id=parsed["warehouse_id"],
-                warehouse_label=parsed["warehouse_label"],
-                channel=parsed["channel"],
-                source="json_import",
-                raw_text=parsed["raw_text"],
-                subtotal=parsed["subtotal"],
-                items=parsed["items"],
-            )
+            if len(parsed_list) > 500:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Too many receipts in one JSON import (max 500 per import).",
+                )
+
             prefs = get_prefs(conn, settings)
-            receipt = create_receipt(
-                conn,
-                payload,
-                window_days=int(prefs["adjustment_window_days"]),
-                retention_days=int(prefs["raw_file_retention_days"]),
-                today=settings.today(),
-                now_iso=settings.now_iso(),
-            )
+            window_days = int(prefs["adjustment_window_days"])
+            retention_days = int(prefs["raw_file_retention_days"])
+
+            if len(parsed_list) == 1:
+                parsed = parsed_list[0]
+                if not parsed["items"]:
+                    raise HTTPException(status_code=400, detail="No valid items found in JSON.")
+                computed_sub = parsed["subtotal"]
+                if computed_sub is None:
+                    computed_sub = round(
+                        sum(
+                            max(0.0, float(it["unit_price_paid"]) - float(it["instant_savings_applied"])) * float(it["qty"])
+                            for it in parsed["items"]
+                        ),
+                        2,
+                    )
+                if not allow_duplicates:
+                    dup = find_duplicate_receipt(
+                        conn,
+                        receipt_number=parsed["receipt_number"],
+                        purchase_date=parsed["purchase_date"],
+                        warehouse_id=parsed["warehouse_id"],
+                        subtotal=float(computed_sub),
+                    )
+                    if dup is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Possible duplicate of saved receipt #{dup['id']} "
+                                f"({dup['purchase_date']} · {dup['warehouse_label'] or 'Warehouse'}, matched by {dup['match_reason']})."
+                            ),
+                        )
+                payload = ReceiptCreateRequest(
+                    receipt_number=parsed["receipt_number"],
+                    purchase_date=parsed["purchase_date"],
+                    warehouse_id=parsed["warehouse_id"],
+                    warehouse_label=parsed["warehouse_label"],
+                    channel=parsed["channel"],
+                    source="json_import",
+                    raw_text=parsed["raw_text"],
+                    subtotal=computed_sub,
+                    items=parsed["items"],
+                )
+                receipt = create_receipt(
+                    conn,
+                    payload,
+                    window_days=window_days,
+                    retention_days=retention_days,
+                    today=today,
+                    now_iso=now_iso,
+                )
+                match_stats = recompute_adjustments(
+                    conn, today, float(prefs["min_savings_amount"]), now_iso
+                )
+                push_summary_webhook(conn, settings)
+                return {
+                    "receipt": receipt,
+                    "matcher": match_stats,
+                    "imported_count": 1,
+                    "skipped_duplicate_count": 0,
+                    "skipped_empty_count": 0,
+                }
+
+            imported: list[dict[str, Any]] = []
+            skipped: list[dict[str, Any]] = []
+            skipped_dup = 0
+            skipped_empty = 0
+
+            for parsed in parsed_list:
+                if not parsed["items"]:
+                    skipped_empty += 1
+                    skipped.append(
+                        {
+                            "purchase_date": parsed["purchase_date"],
+                            "receipt_number": parsed["receipt_number"],
+                            "reason": "no_items",
+                        }
+                    )
+                    continue
+                computed_sub = parsed["subtotal"]
+                if computed_sub is None:
+                    computed_sub = round(
+                        sum(
+                            max(0.0, float(it["unit_price_paid"]) - float(it["instant_savings_applied"])) * float(it["qty"])
+                            for it in parsed["items"]
+                        ),
+                        2,
+                    )
+                if not allow_duplicates:
+                    dup = find_duplicate_receipt(
+                        conn,
+                        receipt_number=parsed["receipt_number"],
+                        purchase_date=parsed["purchase_date"],
+                        warehouse_id=parsed["warehouse_id"],
+                        subtotal=float(computed_sub),
+                    )
+                    if dup is not None:
+                        skipped_dup += 1
+                        skipped.append(
+                            {
+                                "purchase_date": parsed["purchase_date"],
+                                "receipt_number": parsed["receipt_number"],
+                                "reason": f"duplicate ({dup['match_reason']})",
+                            }
+                        )
+                        continue
+                payload = ReceiptCreateRequest(
+                    receipt_number=parsed["receipt_number"],
+                    purchase_date=parsed["purchase_date"],
+                    warehouse_id=parsed["warehouse_id"],
+                    warehouse_label=parsed["warehouse_label"],
+                    channel=parsed["channel"],
+                    source="json_import",
+                    raw_text=parsed["raw_text"],
+                    subtotal=computed_sub,
+                    items=parsed["items"],
+                )
+                receipt = create_receipt(
+                    conn,
+                    payload,
+                    window_days=window_days,
+                    retention_days=retention_days,
+                    today=today,
+                    now_iso=now_iso,
+                )
+                imported.append(receipt)
+
             match_stats = recompute_adjustments(
-                conn, settings.today(), float(prefs["min_savings_amount"]), settings.now_iso()
+                conn, today, float(prefs["min_savings_amount"]), now_iso
             )
-        return {"receipt": receipt, "matcher": match_stats}
+            if imported:
+                push_summary_webhook(conn, settings)
+
+        return {
+            "bulk": True,
+            "imported_count": len(imported),
+            "skipped_duplicate_count": skipped_dup,
+            "skipped_empty_count": skipped_empty,
+            "receipts": imported,
+            "skipped": skipped,
+            "matcher": match_stats,
+        }
 
     @app.get("/api/receipts/file/{filename}", dependencies=[Depends(require_auth)])
     def api_get_receipt_file(filename: str, request: Request):

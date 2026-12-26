@@ -1,6 +1,6 @@
 # Costco Adjust — User Guide & Instruction Manual
 
-**Version:** `0.3.3` · **Last updated:** `2026-12-22`
+**Version:** `0.3.4` · **Last updated:** `2026-12-25`
 
 > This is a **living document**. Anytime a feature, screen, setting, or limit is added, changed, or removed, this guide and its Change Log are updated in the same change. You can also read it anytime inside the app at **`/guide`**.
 
@@ -69,7 +69,7 @@ Every method opens the **Review & Confirm Receipt** screen:
 - **Automatic OCR hardening:** Repairs common character confusions in item numbers (e.g., `O`→`0`, `I`/`l`→`1`, `B`→`8`, `S`→`5`), attaches `TPD/` checkout-discount lines, and rejects bogus quantity multipliers that don't divide evenly into the line total.
 - **Duplicate receipt protection:** Warns you if an uploaded file, barcode/receipt #, or date + warehouse + subtotal matches an already-saved receipt (blocks accidental double-saves unless you check **Save anyway**).
 - **Subtotal check:** Compares parsed items against the printed **Subtotal** — if they don't match, an amber warning flags the exact dollar difference so missed lines aren't silently dropped.
-- **Browser-extension JSON compatibility:** `POST /api/receipts/import` accepts flat JSON exports as well as Costco.com GraphQL `data.receiptsWithCounts.receipts` / legacy `data.receipts` payloads (including `/ITEM_NUMBER` discount lines stored in `frenchItemDescription1`).
+- **Single and bulk JSON import:** Upload a `.json` file on `/receipts` or `POST` to `/api/receipts/import`. Accepts a single receipt object, a bare JSON array (`[...]`), `{"receipts": [...]}`, legacy `data.receipts`, and current Costco.com GraphQL `data.receiptsWithCounts.receipts` payloads (including `/ITEM_NUMBER` discount lines stored in `frenchItemDescription1`). Multi-receipt files open a preview table showing ready, duplicate, and empty receipts before importing, and skip duplicates automatically by default (up to 500 receipts and 15 MB per import).
 - Tap **Save Receipt & Check Deals**. Matches appear immediately on the **Adjustments** tab.
 
 ### Step 2: Automatic Deals & Sales (`/deals`)
@@ -188,6 +188,11 @@ If you specifically want Docker containers to update automatically, you can opt 
 ---
 
 ## 9. Change Log
+
+### `0.3.4` — 2026-12-25
+- **Bulk JSON receipt import (community suggestion from Reddit):** Uploading a `.json` file on `/receipts` or posting to `POST /api/receipts/import` now handles bare JSON arrays (`[...]`), `{"receipts": [...]}`, `data.receipts`, and `data.receiptsWithCounts.receipts` (up to 500 receipts and 15 MB per file). Multi-receipt uploads show a preview table of ready, duplicate, and empty receipts and automatically skip duplicates (including duplicates within the same file) unless opted in.
+- **Receipt text parser improvements (PR #2, thanks to `@Jasen-C`):** Added comma-formatted currency support (`$1,000+` items, quantities, discounts, and subtotals), 4-digit warehouse item numbers, skipping standalone footer `INSTANT SAVINGS $X.XX` summary lines (including comma amounts), and warning when an explicit `/ITEM_NUMBER` discount does not match any item instead of subtracting from the item above.
+- **Coupon TPD & glued footer date fixes (PR #3, thanks to `@parampavar`):** Treated digit-only `TPD/<item>` references as item numbers instead of description text, recognized receipt footer dates with the time glued to the year (e.g. `12/05/202618:44`), and added an anonymized regression fixture (`sample_data/sample_receipt2.txt`).
 
 ### `0.3.3` — 2026-12-22
 - **Safe read-only update notifications:** Added `app/services/update_check.py` (daily cached GitHub Releases/tag check, `CHECK_FOR_UPDATES` opt-out toggle, `GET /api/update-status`, `POST /api/update-check`), **Updates** panel and **Update available** banner in **Settings**, heading anchor links in `/guide`, safe one-command updaters (`update.sh`, `update-docker.sh`, `update-docker.bat`), and `.github/workflows/docker.yml` publishing prebuilt images to `ghcr.io/rmcf1/costco-adjust` on `v*` tags.

@@ -21,11 +21,20 @@ from app.models import normalize_item_number
 # Common Costco receipt line endings (single-character alphanumeric tax codes like Y, N, A, B, E, F, T, 1, 2)
 _TAX_SUFFIX = r"(?:\s+[A-Z0-9])?\s*$"
 
+# Currency amount allowing optional thousands commas (e.g. 4.99, 1099.98, 1,099.98)
+_AMOUNT_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d{1,6})\.\d{2}"
+
+
+def _parse_amount(raw: str) -> float:
+    return float(raw.replace(",", ""))
+
+
 # Line like:  1234567 HUGGIES PLUS 4   49.99 N
 # or:         E       782796 ***KSWTR40PK  11.97 N
+# or:         E       4899   MANDARINS      4.99 Y
 # Also accepts common OCR-confused leading item chars (OoBbIlSsGg -> digits)
 _ITEM_LINE_RE = re.compile(
-    r"^\s*(?:[EF]\s+)?(?P<item>[\dOoBbIlSsGg]{5,8})\s+(?P<desc>[A-Za-z0-9*][^\n]{1,65}?)\s+\$?(?P<price>\d{1,5}\.\d{2})(?P<minus>-?)"
+    rf"^\s*(?:[EF]\s+)?(?P<item>[\dOoBbIlSsGg]{{4,8}})\s+(?P<desc>[A-Za-z0-9*][^\n]{{1,65}}?)\s+\$?(?P<price>{_AMOUNT_PAT})(?P<minus>-?)"
     + _TAX_SUFFIX
 )
 
@@ -35,31 +44,33 @@ _OCR_DIGIT_MAP = str.maketrans("OoBbIlSsGg", "0088115599")
 def _repair_ocr_item_number(raw: str) -> str | None:
     """Fix common OCR digit confusions (O->0, B->8, I/l->1, S->5, g->9) in item tokens."""
     fixed = raw.strip().translate(_OCR_DIGIT_MAP)
-    if fixed.isdigit() and 5 <= len(fixed) <= 8:
+    if fixed.isdigit() and 4 <= len(fixed) <= 8:
         return fixed
     return None
 
 # Line with discount / TPD cross-reference:
 #   345678 /1234567        10.00-
+#   405775 / 4899           1.50-
 #   TPD/1234567             4.00-
 #   TPD/HUGGIES             5.00-
 #   0000345678 / 1234567   -10.00
 _DISCOUNT_REF_RE = re.compile(
-    r"(?:/\s*(?P<ref>\d{5,8})|\bTPD\s*/\s*(?P<tpd_label>[A-Za-z0-9]+)|INSTANT\s+SAVINGS|MFR\s+CPN).*?\$?(?P<lead>-?)(?P<amt>\d{1,5}\.\d{2})(?P<trail>-?)",
+    rf"(?:/\s*(?P<ref>\d{{4,8}})|\bTPD\s*/\s*(?P<tpd_label>[A-Za-z0-9]+)|INSTANT\s+SAVINGS|MFR\s+CPN).*?\$?(?P<lead>-?)(?P<amt>{_AMOUNT_PAT})(?P<trail>-?)",
     re.IGNORECASE,
 )
 
 # Standalone quantity multiplier line that may precede or follow an item:
 #   2 @ 12.99  25.98   OR   3 @ $9.99
 _QTY_LINE_RE = re.compile(
-    r"^\s*(?P<qty>\d{1,3})\s*@\s*\$?(?P<unit>\d{1,5}\.\d{2})(?:\s+\$?(?P<total>\d{1,6}\.\d{2}))?",
+    rf"^\s*(?P<qty>\d{{1,3}})\s*@\s*\$?(?P<unit>{_AMOUNT_PAT})(?:\s+\$?(?P<total>{_AMOUNT_PAT}))?",
     re.IGNORECASE,
 )
 
 # Receipt date formats
 _DATE_PATTERNS = [
     (re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b"), "ymd"),
-    (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b"), "mdy4"),
+    # Real Costco footers can glue the time to the year: "12/05/202618:44"
+    (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})(?=\d{2}:\d{2}|\b)"), "mdy4"),
     (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2})\b"), "mdy2"),
     (
         re.compile(
@@ -78,7 +89,7 @@ _RECEIPT_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _BARCODE_RE = re.compile(r"^\s*(\d{18,24})\s*$", re.MULTILINE)
-_SUBTOTAL_RE = re.compile(r"\bSUBTOTAL\s+\$?(\d{1,6}\.\d{2})", re.IGNORECASE)
+_SUBTOTAL_RE = re.compile(rf"\bSUBTOTAL\s+\$?({_AMOUNT_PAT})", re.IGNORECASE)
 
 _IGNORE_DESC_KEYWORDS = (
     "SUBTOTAL",
@@ -199,7 +210,7 @@ def parse_receipt_text(
     subtotal: float | None = None
     sm = _SUBTOTAL_RE.search(text)
     if sm:
-        subtotal = float(sm.group(1))
+        subtotal = _parse_amount(sm.group(1))
 
     items: list[dict[str, Any]] = []
     items_by_number: dict[str, list[dict[str, Any]]] = {}
@@ -213,17 +224,22 @@ def parse_receipt_text(
             continue
 
         # Check discount/TPD/instant-savings line first (e.g. "345678 /1234567 10.00-" or "TPD/HUGGIES 5.00-")
+        # Skip receipt-wide summary lines like "INSTANT SAVINGS $9.70" (no minus sign and no item/TPD ref)
         dm = _DISCOUNT_REF_RE.search(line)
         if dm and (
             dm.group("lead") == "-"
             or dm.group("trail") == "-"
-            or "/" in line
-            or "SAVINGS" in upper
-            or "TPD/" in upper
+            or bool(dm.group("ref"))
+            or bool(dm.group("tpd_label"))
         ):
-            disc = round(float(dm.group("amt")), 2)
+            disc = round(_parse_amount(dm.group("amt")), 2)
             ref = normalize_item_number(dm.group("ref") or "")
             tpd_label = (dm.group("tpd_label") or "").strip().lower()
+            # "TPD/1234567" (numeric reference) is captured into tpd_label by the
+            # regex alternation; treat digit-only labels as item-number references.
+            if not ref and tpd_label.isdigit() and 4 <= len(tpd_label) <= 12:
+                ref = normalize_item_number(tpd_label)
+                tpd_label = ""
             target_item: dict[str, Any] | None = None
             if ref and ref in items_by_number:
                 target_item = items_by_number[ref][-1]
@@ -232,6 +248,11 @@ def parse_receipt_text(
                     if tpd_label in (cand["raw_description"] or "").lower():
                         target_item = cand
                         break
+            if target_item is None and ref:
+                warnings.append(
+                    f"Discount of ${disc:.2f} references item #{ref}, which was not found on the receipt."
+                )
+                continue
             if target_item is None and items:
                 target_item = items[-1]
             if target_item is not None and disc > 0:
@@ -245,7 +266,7 @@ def parse_receipt_text(
         qm = _QTY_LINE_RE.match(line)
         if qm:
             qty_val = float(qm.group("qty"))
-            unit_val = float(qm.group("unit"))
+            unit_val = _parse_amount(qm.group("unit"))
             pending_qty = (qty_val, unit_val)
             continue
 
@@ -261,7 +282,7 @@ def parse_receipt_text(
         item_num = _repair_ocr_item_number(im.group("item"))
         if not item_num:
             continue
-        raw_price = round(float(im.group("price")), 2)
+        raw_price = round(_parse_amount(im.group("price")), 2)
         is_negative = im.group("minus") == "-"
 
         if is_negative:
@@ -455,31 +476,47 @@ def parse_with_vision_ai(
         return None, f"Vision AI fallback error: {exc}"
 
 
-def _unwrap_costco_graphql_receipt(data: dict[str, Any]) -> dict[str, Any]:
-    """Unwrap Costco.com GraphQL wrappers (legacy `data.receipts` & newer `data.receiptsWithCounts.receipts`)."""
-    gql_data = data.get("data")
+def _unwrap_costco_graphql_receipts(loaded: Any) -> list[dict[str, Any]]:
+    """Extract one or more receipt dicts from bare lists or Costco.com JSON wrappers.
+
+    Supports:
+    - Single receipt object: `{...}`
+    - Bare JSON array: `[{...}, {...}]`
+    - List wrapper: `{"receipts": [...]}`
+    - Legacy GraphQL wrapper: `{"data": {"receipts": [...]}}`
+    - Current GraphQL wrapper: `{"data": {"receiptsWithCounts": {"receipts": [...]}}}`
+    """
+    if isinstance(loaded, list):
+        out: list[dict[str, Any]] = []
+        for entry in loaded:
+            if isinstance(entry, dict):
+                out.extend(_unwrap_costco_graphql_receipts(entry))
+        return out
+    if not isinstance(loaded, dict):
+        raise ValueError("JSON receipt must be an object or array of objects.")
+
+    gql_data = loaded.get("data")
     if isinstance(gql_data, dict):
         rwc = gql_data.get("receiptsWithCounts")
-        if isinstance(rwc, dict) and isinstance(rwc.get("receipts"), list) and rwc["receipts"]:
-            return rwc["receipts"][0]
+        if isinstance(rwc, dict) and isinstance(rwc.get("receipts"), list):
+            return [r for r in rwc["receipts"] if isinstance(r, dict)]
         legacy = gql_data.get("receipts")
-        if isinstance(legacy, list) and legacy:
-            return legacy[0]
-    return data
+        if isinstance(legacy, list):
+            return [r for r in legacy if isinstance(r, dict)]
+
+    top_list = loaded.get("receipts")
+    if isinstance(top_list, list):
+        return [r for r in top_list if isinstance(r, dict)]
+
+    return [loaded]
 
 
-def parse_json_receipt(raw_json: str, warehouses: list[dict[str, Any]], fallback_date: date) -> dict[str, Any]:
-    """Parse normalized JSON receipt export or Costco.com GraphQL receipt JSON.
-
-    Supports both legacy `data.receipts` and newer `data.receiptsWithCounts.receipts`
-    wrappers, and attaches modifier/discount lines whose `/ITEM_NUMBER` reference lives
-    inside `frenchItemDescription1`.
-    """
-    loaded = json.loads(raw_json)
-    if not isinstance(loaded, dict):
-        raise ValueError("JSON receipt must be an object.")
-    data = _unwrap_costco_graphql_receipt(loaded)
-
+def _parse_single_json_receipt(
+    data: dict[str, Any],
+    raw_json_chunk: str,
+    warehouses: list[dict[str, Any]],
+    fallback_date: date,
+) -> dict[str, Any]:
     raw_date = str(
         data.get("purchase_date")
         or data.get("transactionDate")
@@ -553,7 +590,8 @@ def parse_json_receipt(raw_json: str, warehouses: list[dict[str, Any]], fallback
     if channel not in {"warehouse", "online"}:
         channel = "warehouse"
 
-    subtotal = data.get("subtotal") if "subtotal" in data else data.get("subTotal")
+    raw_subtotal = data.get("subtotal") if "subtotal" in data else data.get("subTotal")
+    subtotal = float(raw_subtotal) if raw_subtotal not in (None, "") else None
     return {
         "receipt_number": str(data.get("receipt_number") or data.get("transactionBarcode") or ""),
         "purchase_date": purchase_date,
@@ -561,10 +599,35 @@ def parse_json_receipt(raw_json: str, warehouses: list[dict[str, Any]], fallback
         "warehouse_label": "Costco.com (Online)" if channel == "online" else warehouse_label,
         "channel": channel,
         "subtotal": subtotal,
-        "raw_text": raw_json[:50000],
+        "raw_text": raw_json_chunk[:50000],
         "items": items,
         "warnings": [] if items else ["No valid items found in JSON payload."],
     }
+
+
+def parse_json_receipts(
+    raw_json: str, warehouses: list[dict[str, Any]], fallback_date: date
+) -> list[dict[str, Any]]:
+    """Parse one or many Costco JSON receipts from a single export payload."""
+    loaded = json.loads(raw_json)
+    receipt_dicts = _unwrap_costco_graphql_receipts(loaded)
+    if not receipt_dicts:
+        raise ValueError("No receipts found in JSON payload.")
+    is_bulk = len(receipt_dicts) > 1
+    return [
+        _parse_single_json_receipt(
+            entry,
+            json.dumps(entry) if is_bulk else raw_json,
+            warehouses,
+            fallback_date,
+        )
+        for entry in receipt_dicts
+    ]
+
+
+def parse_json_receipt(raw_json: str, warehouses: list[dict[str, Any]], fallback_date: date) -> dict[str, Any]:
+    """Parse the first receipt from a normalized JSON export or Costco.com GraphQL payload."""
+    return parse_json_receipts(raw_json, warehouses, fallback_date)[0]
 
 
 def is_valid_image_bytes(raw_bytes: bytes) -> bool:

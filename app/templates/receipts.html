@@ -123,6 +123,29 @@
   </form>
 </section>
 
+<section id="bulk-json-section" class="panel mt-md" hidden>
+  <div class="section-head">
+    <h2>Bulk JSON Receipt Import</h2>
+    <button type="button" class="btn btn-ghost btn-sm" data-action="close-bulk-review">Cancel</button>
+  </div>
+  <p id="bulk-summary-text" class="muted small"></p>
+  <div class="table-wrap mt-sm">
+    <table>
+      <thead>
+        <tr><th>Date</th><th>Warehouse</th><th>Receipt #</th><th>Items</th><th>Subtotal</th><th>Status</th></tr>
+      </thead>
+      <tbody id="bulk-receipts-tbody"></tbody>
+    </table>
+  </div>
+  <label class="checkbox-field mt-sm">
+    <input type="checkbox" id="bulk-allow-dup" />
+    <span>Import duplicate receipts too</span>
+  </label>
+  <div class="form-row mt-md">
+    <button type="button" id="bulk-import-confirm-btn" class="btn btn-success" data-action="confirm-bulk-import">Import Receipts & Check Deals</button>
+  </div>
+</section>
+
 <section class="mt-lg">
   <div class="section-head">
     <h2>Saved Receipts ({{ receipts|length }})</h2>
